@@ -115,6 +115,12 @@ public class TrueTypeFont extends FileFont {
     public static final int POSTSCRIPT_NAME_ID = 6;
     public static final int TYPOGRAPHIC_FAMILY_NAME_ID = 16;
     public static final int TYPOGRAPHIC_SUBFAMILY_NAME_ID = 17;
+    public static final int VARIATIONS_POSTSCRIPT_NAME_PREFIX_ID = 25;
+
+    private static final int WGHT_AXIS_TAG = 0x77676874; // 'wght'
+    private static final int WDTH_AXIS_TAG = 0x77647468; // 'wdth'
+    private static final int ITAL_AXIS_TAG = 0x6974616C; // 'ital'
+    private static final int SLNT_AXIS_TAG = 0x736C6E74; // 'slnt'
 
     private static final short US_LCID = 0x0409;  // US English - default
 
@@ -152,11 +158,17 @@ public class TrueTypeFont extends FileFont {
 
     TTDisposerRecord disposerRecord = new TTDisposerRecord();
 
-    /* > 0 only if this font is a part of a collection */
+    /* Encodes (namedInstanceIndex << 16) | ttcIndex for FreeType/HarfBuzz. */
     int fontIndex = 0;
 
-    /* Number of fonts in this collection. ==1 if not a collection */
+    /* Number of fonts in this TTC collection. ==1 if not a collection */
     int directoryCount = 1;
+
+    /* Total number of logical faces including variable font named instances. */
+    int fontCount = 1;
+
+    /* True when this object represents a non-default variable named instance. */
+    private boolean variationInstance = false;
 
     /* offset in file of table directory for this font */
     int directoryOffset; // 12 if its not a collection.
@@ -449,28 +461,209 @@ public class TrueTypeFont extends FileFont {
     private static final int DIRECTORYHEADERSIZE = 12;
     private static final int DIRECTORYENTRYSIZE = 16;
 
+    /* Parsed 'fvar' table metadata used only during init(). */
+    private static final class FvarInfo {
+        final int[] axisTags;
+        final float[] axisDefaults;
+        final int instanceCount;
+        final int defaultInstanceIndex; // 1-based index matching all defaults, or 0
+        final int[] subfamilyNameIDs;
+        final int[] postScriptNameIDs;
+        final float[][] coordinates;
+
+        FvarInfo(int[] axisTags, float[] axisDefaults, int instanceCount,
+                 int defaultInstanceIndex, int[] subfamilyNameIDs,
+                 int[] postScriptNameIDs, float[][] coordinates) {
+            this.axisTags = axisTags;
+            this.axisDefaults = axisDefaults;
+            this.instanceCount = instanceCount;
+            this.defaultInstanceIndex = defaultInstanceIndex;
+            this.subfamilyNameIDs = subfamilyNameIDs;
+            this.postScriptNameIDs = postScriptNameIDs;
+            this.coordinates = coordinates;
+        }
+
+        int getLogicalCount() {
+            return (defaultInstanceIndex > 0) ? instanceCount : (instanceCount + 1);
+        }
+
+        int getNamedInstanceIndex(int localSlot) {
+            if (localSlot <= 0) {
+                return defaultInstanceIndex;
+            }
+            if (defaultInstanceIndex > 0) {
+                return (localSlot < defaultInstanceIndex) ? localSlot : (localSlot + 1);
+            }
+            return localSlot;
+        }
+    }
+
+    private DirectoryEntry[] readTableDirectory(int headerOffset)
+        throws FontFormatException {
+        ByteBuffer buffer = readBlock(headerOffset + 4, 2);
+        if (buffer == null || buffer.capacity() < 2) {
+            throw new FontFormatException("Unable to read table count");
+        }
+        int count = buffer.getShort() & 0xffff;
+        int dirOffset = headerOffset + DIRECTORYHEADERSIZE;
+        ByteBuffer bbuffer = readBlock(dirOffset, count * DIRECTORYENTRYSIZE);
+        if (bbuffer == null || bbuffer.capacity() < count * DIRECTORYENTRYSIZE) {
+            throw new FontFormatException("Unable to read table directory");
+        }
+        IntBuffer ibuffer = bbuffer.asIntBuffer();
+        DirectoryEntry[] entries = new DirectoryEntry[count];
+        for (int i = 0; i < count; i++) {
+            DirectoryEntry table = new DirectoryEntry();
+            entries[i] = table;
+            table.tag = ibuffer.get();
+            /* checksum */ ibuffer.get();
+            table.offset = ibuffer.get() & 0x7FFFFFFF;
+            table.length = ibuffer.get() & 0x7FFFFFFF;
+            if ((table.offset + table.length < table.length) ||
+                (table.offset + table.length > fileSize)) {
+                throw new FontFormatException("bad table, tag=" + table.tag);
+            }
+        }
+        return entries;
+    }
+
+    private static DirectoryEntry findDirectoryEntry(DirectoryEntry[] entries, int tag) {
+        for (int i = 0; i < entries.length; i++) {
+            if (entries[i].tag == tag) {
+                return entries[i];
+            }
+        }
+        return null;
+    }
+
+    private static FvarInfo parseFvar(ByteBuffer fvarTable) {
+        if (fvarTable == null || fvarTable.capacity() < 16) {
+            return null;
+        }
+        int majorVersion = fvarTable.getShort(0) & 0xffff;
+        int minorVersion = fvarTable.getShort(2) & 0xffff;
+        if (majorVersion != 1 || minorVersion != 0) {
+            return null;
+        }
+        int axesArrayOffset = fvarTable.getShort(4) & 0xffff;
+        int axisCount = fvarTable.getShort(8) & 0xffff;
+        int axisSize = fvarTable.getShort(10) & 0xffff;
+        int instanceCount = fvarTable.getShort(12) & 0xffff;
+        int instanceSize = fvarTable.getShort(14) & 0xffff;
+
+        int minInstanceSize = 4 + axisCount * 4;
+        if (axisCount == 0 || instanceCount == 0 || axisSize < 20 || instanceSize < minInstanceSize) {
+            return null;
+        }
+        long instBase = axesArrayOffset + (long) axisCount * axisSize;
+        long requiredBytes = instBase + (long) instanceCount * instanceSize;
+        if (requiredBytes > fvarTable.capacity() || instBase > Integer.MAX_VALUE) {
+            return null;
+        }
+
+        int[] axisTags = new int[axisCount];
+        float[] axisDefaults = new float[axisCount];
+        for (int a = 0; a < axisCount; a++) {
+            int pos = axesArrayOffset + a * axisSize;
+            axisTags[a] = fvarTable.getInt(pos);
+            axisDefaults[a] = fvarTable.getInt(pos + 8) / 65536.0f;
+        }
+
+        boolean hasPostScriptName = instanceSize >= minInstanceSize + 2;
+        int[] subfamilyNameIDs = new int[instanceCount];
+        int[] postScriptNameIDs = new int[instanceCount];
+        float[][] coordinates = new float[instanceCount][axisCount];
+        int defaultInstanceIndex = 0;
+
+        for (int i = 0; i < instanceCount; i++) {
+            int pos = (int) instBase + i * instanceSize;
+            subfamilyNameIDs[i] = fvarTable.getShort(pos) & 0xffff;
+            boolean matchesDefault = true;
+            for (int a = 0; a < axisCount; a++) {
+                float val = fvarTable.getInt(pos + 4 + a * 4) / 65536.0f;
+                coordinates[i][a] = val;
+                if (Math.abs(val - axisDefaults[a]) > 1e-4f) {
+                    matchesDefault = false;
+                }
+            }
+            if (matchesDefault && defaultInstanceIndex == 0) {
+                defaultInstanceIndex = i + 1;
+            }
+            if (hasPostScriptName) {
+                int psId = fvarTable.getShort(pos + minInstanceSize) & 0xffff;
+                postScriptNameIDs[i] = (psId == 0xFFFF || psId == 0) ? -1 : psId;
+            } else {
+                postScriptNameIDs[i] = -1;
+            }
+        }
+
+        return new FvarInfo(axisTags, axisDefaults, instanceCount,
+                            defaultInstanceIndex, subfamilyNameIDs,
+                            postScriptNameIDs, coordinates);
+    }
+
     protected void init(int fIndex) throws FontFormatException  {
         int headerOffset = 0;
+        int ttcIndex = 0;
+        int localInstSlot = 0;
+        FvarInfo fvar = null;
         ByteBuffer buffer = readBlock(0, TTCHEADERSIZE);
         try {
+            if (fIndex < 0) {
+                throw new FontFormatException("Bad font index");
+            }
             switch (buffer.getInt()) {
 
             case ttcfTag:
                 buffer.getInt(); // skip TTC version ID
                 directoryCount = buffer.getInt();
-                if (fIndex >= directoryCount) {
+                if (directoryCount <= 0) {
+                    throw new FontFormatException("Bad collection count");
+                }
+                ByteBuffer offsetsBuf = readBlock(TTCHEADERSIZE, 4 * directoryCount);
+                if (offsetsBuf == null || offsetsBuf.capacity() < 4 * directoryCount) {
+                    throw new FontFormatException("Unable to read TTC offsets");
+                }
+                int runningTotal = 0;
+                for (int d = 0; d < directoryCount; d++) {
+                    int off = offsetsBuf.getInt();
+                    DirectoryEntry[] dir = readTableDirectory(off);
+                    DirectoryEntry fvarEntry = findDirectoryEntry(dir, fvarTag);
+                    FvarInfo dFvar = (fvarEntry != null)
+                        ? parseFvar(readBlock(fvarEntry.offset, fvarEntry.length))
+                        : null;
+                    int count = (dFvar != null) ? dFvar.getLogicalCount() : 1;
+                    if (fIndex >= runningTotal && fIndex < runningTotal + count) {
+                        ttcIndex = d;
+                        headerOffset = off;
+                        tableDirectory = dir;
+                        numTables = dir.length;
+                        directoryOffset = off + DIRECTORYHEADERSIZE;
+                        fontDataSize = Math.max(0, fileSize - off);
+                        fvar = dFvar;
+                        localInstSlot = fIndex - runningTotal;
+                    }
+                    runningTotal += count;
+                }
+                fontCount = runningTotal;
+                if (tableDirectory == null) {
                     throw new FontFormatException("Bad collection index");
                 }
-                fontIndex = fIndex;
-                buffer = readBlock(TTCHEADERSIZE+4*fIndex, 4);
-                headerOffset = buffer.getInt();
-                fontDataSize = Math.max(0, fileSize - headerOffset);
                 break;
 
             case v1ttTag:
             case trueTag:
             case ottoTag:
                 fontDataSize = fileSize;
+                tableDirectory = readTableDirectory(headerOffset);
+                numTables = tableDirectory.length;
+                directoryOffset = headerOffset + DIRECTORYHEADERSIZE;
+                fvar = parseFvar(getTableBuffer(fvarTag));
+                fontCount = (fvar != null) ? fvar.getLogicalCount() : 1;
+                if (fIndex >= fontCount) {
+                    throw new FontFormatException("Bad font index");
+                }
+                localInstSlot = fIndex;
                 break;
 
             default:
@@ -478,31 +671,11 @@ public class TrueTypeFont extends FileFont {
                                               getPublicFileName());
             }
 
-            /* Now have the offset of this TT font (possibly within a TTC)
-             * After the TT version/scaler type field, is the short
-             * representing the number of tables in the table directory.
-             * The table directory begins at 12 bytes after the header.
-             * Each table entry is 16 bytes long (4 32-bit ints)
-             */
-            buffer = readBlock(headerOffset+4, 2);
-            numTables = buffer.getShort();
-            directoryOffset = headerOffset+DIRECTORYHEADERSIZE;
-            ByteBuffer bbuffer = readBlock(directoryOffset,
-                                           numTables*DIRECTORYENTRYSIZE);
-            IntBuffer ibuffer = bbuffer.asIntBuffer();
-            DirectoryEntry table;
-            tableDirectory = new DirectoryEntry[numTables];
-            for (int i=0; i<numTables;i++) {
-                tableDirectory[i] = table = new DirectoryEntry();
-                table.tag   =  ibuffer.get();
-                /* checksum */ ibuffer.get();
-                table.offset = ibuffer.get() & 0x7FFFFFFF;
-                table.length = ibuffer.get() & 0x7FFFFFFF;
-                if ((table.offset + table.length < table.length) ||
-                    (table.offset + table.length > fileSize))
-                {
-                    throw new FontFormatException("bad table, tag="+table.tag);
-                }
+            if (fvar != null && localInstSlot > 0) {
+                int namedInst = fvar.getNamedInstanceIndex(localInstSlot);
+                fontIndex = (namedInst << 16) | ttcIndex;
+            } else {
+                fontIndex = ttcIndex;
             }
 
             if (getDirectoryEntry(headTag) == null) {
@@ -540,6 +713,9 @@ public class TrueTypeFont extends FileFont {
         ByteBuffer os2_Table = getTableBuffer(os_2Tag);
         setStyle(os2_Table);
         setCJKSupport(os2_Table);
+        if (fvar != null) {
+            applyVariationInstance(fvar, localInstSlot);
+        }
     }
 
     /* The array index corresponds to a bit offset in the TrueType
@@ -1310,11 +1486,211 @@ public class TrueTypeFont extends FileFont {
         return foundName;
     }
 
+    /* Look up an English name table string by unsigned 16-bit nameID. */
+    private String lookupNameById(int targetNameID) {
+        if (targetNameID <= 0) {
+            return null;
+        }
+        ByteBuffer buffer = getTableBuffer(nameTag);
+        if (buffer == null || buffer.capacity() < 6) {
+            return null;
+        }
+        ShortBuffer sbuffer = buffer.asShortBuffer();
+        sbuffer.get(); // format
+        int numRecords = sbuffer.get() & 0xffff;
+        int stringPtr = sbuffer.get() & 0xffff;
+        String fallback = null;
+        for (int i = 0; i < numRecords; i++) {
+            if (sbuffer.remaining() < 6) {
+                break;
+            }
+            short platformID = sbuffer.get();
+            short encodingID = sbuffer.get();
+            short langID = sbuffer.get();
+            int nameID = sbuffer.get() & 0xffff;
+            int nameLen = sbuffer.get() & 0xffff;
+            int namePtr = (sbuffer.get() & 0xffff) + stringPtr;
+            if (nameID != targetNameID || namePtr + nameLen > buffer.capacity()) {
+                continue;
+            }
+            if (platformID == MS_PLATFORM_ID) {
+                String s = makeString(buffer, namePtr, nameLen, platformID, encodingID);
+                if (langID == ENGLISH_LOCALE_ID) {
+                    return s;
+                }
+                if (fallback == null) {
+                    fallback = s;
+                }
+            } else if (platformID == MAC_PLATFORM_ID &&
+                       encodingID == MACROMAN_SPECIFIC_ID &&
+                       langID == MACROMAN_ENGLISH_LANG &&
+                       fallback == null) {
+                fallback = makeString(buffer, namePtr, nameLen, platformID, encodingID);
+            }
+        }
+        return fallback;
+    }
+
+    private static int widthPercentToClass(float percent) {
+        if (percent < 56.25f) return 1;
+        if (percent < 68.75f) return 2;
+        if (percent < 81.25f) return 3;
+        if (percent < 93.75f) return 4;
+        if (percent < 106.25f) return 5;
+        if (percent < 118.75f) return 6;
+        if (percent < 137.5f) return 7;
+        if (percent < 175.0f) return 8;
+        return 9;
+    }
+
+    private static String stripWord(String input, String word) {
+        String[] parts = input.trim().split("\\s+");
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (!part.isEmpty() && !part.equalsIgnoreCase(word)) {
+                if (sb.length() > 0) {
+                    sb.append(' ');
+                }
+                sb.append(part);
+            }
+        }
+        return sb.toString();
+    }
+
+    private void applyVariationInstance(FvarInfo fvar, int localInstSlot) {
+        String baseFamily = familyName;
+        String baseTypoFamily = (typographicFamilyName != null && !typographicFamilyName.isEmpty())
+            ? typographicFamilyName
+            : familyName;
+
+        // Keep default master names and OS/2 style intact for slot 0.
+        if (localInstSlot == 0) {
+            if (typographicSubfamilyName == null && fvar.defaultInstanceIndex > 0) {
+                typographicSubfamilyName =
+                    lookupNameById(fvar.subfamilyNameIDs[fvar.defaultInstanceIndex - 1]);
+            }
+            return;
+        }
+
+        variationInstance = true;
+        int idx = fvar.getNamedInstanceIndex(localInstSlot) - 1;
+        String subName = lookupNameById(fvar.subfamilyNameIDs[idx]);
+        if (subName == null || subName.isEmpty()) {
+            subName = "Instance " + (idx + 1);
+        }
+
+        typographicFamilyName = baseTypoFamily;
+        typographicSubfamilyName = subName;
+        fullName = baseTypoFamily + " " + subName;
+        localeFullName = fullName;
+
+        // Resolve or synthesize a unique PostScript name for this instance.
+        String psName = lookupNameById(fvar.postScriptNameIDs[idx]);
+        if (psName == null || psName.isEmpty()) {
+            String psPrefix = lookupNameById(VARIATIONS_POSTSCRIPT_NAME_PREFIX_ID);
+            if (psPrefix == null || psPrefix.isEmpty()) {
+                psPrefix = (postScriptName != null) ? postScriptName : baseTypoFamily.replaceAll("\\s+", "");
+                if (psPrefix.endsWith("-Regular")) {
+                    psPrefix = psPrefix.substring(0, psPrefix.length() - "-Regular".length());
+                } else if (psPrefix.endsWith("-Italic")) {
+                    psPrefix = psPrefix.substring(0, psPrefix.length() - "-Italic".length());
+                }
+            }
+            psName = psPrefix + "-" + subName.replaceAll("[^A-Za-z0-9_]", "");
+        }
+        postScriptName = psName;
+
+        // Apply axis coordinates to weight, width, italic, and non-RIBBI detection.
+        boolean hasWght = false;
+        float wghtVal = (fontWeight > 0) ? fontWeight : Font2D.FWEIGHT_NORMAL;
+        float defaultWght = wghtVal;
+        boolean isItalic = (style & Font.ITALIC) != 0;
+        boolean otherAxesDefault = true;
+
+        float[] coords = fvar.coordinates[idx];
+        for (int a = 0; a < fvar.axisTags.length; a++) {
+            int tag = fvar.axisTags[a];
+            float val = coords[a];
+            float def = fvar.axisDefaults[a];
+            if (tag == WGHT_AXIS_TAG) {
+                hasWght = true;
+                wghtVal = val;
+                defaultWght = def;
+                fontWeight = Math.max(1, Math.min(1000, Math.round(val)));
+            } else if (tag == ITAL_AXIS_TAG) {
+                isItalic = (val >= 0.5f);
+            } else if (tag == SLNT_AXIS_TAG) {
+                if (Math.abs(val) > 1e-4f) {
+                    isItalic = true;
+                } else if (Math.abs(def) > 1e-4f) {
+                    isItalic = false;
+                }
+            } else {
+                if (tag == WDTH_AXIS_TAG) {
+                    fontWidth = widthPercentToClass(val);
+                }
+                if (Math.abs(val - def) > 1e-4f) {
+                    otherAxesDefault = false;
+                }
+            }
+        }
+
+        // Map RIBBI weights into the base family and extra weights/widths into sub-families.
+        String withoutItalic = stripWord(stripWord(subName, "Italic"), "Oblique");
+        boolean isRegularWeight = !hasWght || Math.abs(wghtVal - defaultWght) < 1.0f;
+        boolean isBoldWeight = (fontWeight == Font2D.FWEIGHT_BOLD)
+            || (hasWght && Math.abs(wghtVal - 700.0f) < 1.0f)
+            || withoutItalic.equalsIgnoreCase("Bold");
+
+        if (otherAxesDefault) {
+            if (isRegularWeight) {
+                familyName = baseFamily;
+                style = isItalic ? Font.ITALIC : Font.PLAIN;
+            } else if (isBoldWeight) {
+                familyName = baseFamily;
+                style = isItalic ? (Font.BOLD | Font.ITALIC) : Font.BOLD;
+            } else {
+                familyName = withoutItalic.isEmpty()
+                    ? baseTypoFamily
+                    : (baseTypoFamily + " " + withoutItalic);
+                style = isItalic ? Font.ITALIC : Font.PLAIN;
+            }
+        } else {
+            if (isBoldWeight) {
+                String qualifier = stripWord(withoutItalic, "Bold");
+                familyName = qualifier.isEmpty()
+                    ? baseTypoFamily
+                    : (baseTypoFamily + " " + qualifier);
+                style = isItalic ? (Font.BOLD | Font.ITALIC) : Font.BOLD;
+            } else if (isRegularWeight) {
+                String qualifier = stripWord(withoutItalic, "Regular");
+                familyName = qualifier.isEmpty()
+                    ? baseTypoFamily
+                    : (baseTypoFamily + " " + qualifier);
+                style = isItalic ? Font.ITALIC : Font.PLAIN;
+            } else {
+                familyName = withoutItalic.isEmpty()
+                    ? baseTypoFamily
+                    : (baseTypoFamily + " " + withoutItalic);
+                style = isItalic ? Font.ITALIC : Font.PLAIN;
+            }
+        }
+        localeFamilyName = familyName;
+    }
+
     /**
-     * @return number of logical fonts. Is "1" for all but TTC files
+     * @return number of logical fonts (TTC faces and variable named instances)
      */
     public int getFontCount() {
-        return directoryCount;
+        return fontCount;
+    }
+
+    int getFaceIndex() {
+        return fontIndex;
+    }
+
+    boolean isVariationInstance() {
+        return variationInstance;
     }
 
     protected synchronized FontScaler getScaler() {
@@ -1336,7 +1712,7 @@ public class TrueTypeFont extends FileFont {
 
     @Override
     public String getFontName(Locale locale) {
-        if (locale == null) {
+        if (locale == null || variationInstance) {
             return fullName;
         } else if (locale.equals(nameLocale) && localeFullName != null) {
             return localeFullName;
@@ -1585,7 +1961,7 @@ public class TrueTypeFont extends FileFont {
 
     @Override
     public String getFamilyName(Locale locale) {
-        if (locale == null) {
+        if (locale == null || variationInstance) {
             return familyName;
         } else if (locale.equals(nameLocale) && localeFamilyName != null) {
             return localeFamilyName;
@@ -1646,6 +2022,9 @@ public class TrueTypeFont extends FileFont {
     }
 
     String[] getAllFamilyNames() {
+        if (variationInstance) {
+            return new String[] { familyName };
+        }
         HashSet<String> aSet = new HashSet<>();
         try {
             initAllNames(FAMILY_NAME_ID, aSet);
@@ -1656,6 +2035,9 @@ public class TrueTypeFont extends FileFont {
     }
 
     String[] getAllFullNames() {
+        if (variationInstance) {
+            return new String[] { fullName };
+        }
         HashSet<String> aSet = new HashSet<>();
         try {
             initAllNames(FULL_NAME_ID, aSet);

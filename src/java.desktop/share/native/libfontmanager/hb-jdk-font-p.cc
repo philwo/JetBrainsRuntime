@@ -205,9 +205,12 @@ reference_table(hb_face_t *face HB_UNUSED, hb_tag_t tag, void *user_data) {
 
 extern "C" {
 
-JDKEXPORT hb_face_t* HBCreateFace(GetTableDataFn *get_data_upcall_fn) {
+JDKEXPORT hb_face_t* HBCreateFace(GetTableDataFn *get_data_upcall_fn, unsigned int face_index) {
 
     hb_face_t *face = hb_face_create_for_tables(reference_table, get_data_upcall_fn, NULL);
+    if (face != NULL && face_index != 0) {
+        hb_face_set_index(face, face_index);
+    }
     return face;
 }
 

@@ -242,6 +242,10 @@ public final class FontConfigManager {
         }
     }
 
+    private static boolean isMultiFaceFont(PhysicalFont font) {
+        return (font instanceof TrueTypeFont ttf) && ttf.getFontCount() > 1;
+    }
+
     public PhysicalFont registerFromFcInfo(FcCompFont fcInfo) {
 
         SunFontManager fm = SunFontManager.getInstance();
@@ -257,20 +261,20 @@ public final class FontConfigManager {
         boolean isTTC = ext.equals(".ttc");
 
         /* If this file is already registered, can just return its font.
-         * However we do need to check in case it's a TTC as we need
-         * a specific font, so rather than directly returning it, let
-         * findFont2D resolve that.
+         * However we do need to check in case it's a TTC or multi-instance
+         * variable font as we need a specific face, so rather than directly
+         * returning it, let findFont2D resolve that.
          */
         PhysicalFont physFont = fm.getRegisteredFontFile(fontFile);
         if (physFont != null) {
-            if (isTTC) {
+            if (isTTC || isMultiFaceFont(physFont)) {
                 Font2D f2d = fm.findFont2D(fcInfo.firstFont.familyName,
                                            fcInfo.style,
                                            FontManager.NO_FALLBACK);
                 if (f2d instanceof PhysicalFont) { /* paranoia */
                     return (PhysicalFont)f2d;
                 } else {
-                    return null;
+                    return isTTC ? null : physFont;
                 }
             } else {
                 return physFont;
@@ -289,16 +293,16 @@ public final class FontConfigManager {
         if (physFont == null &&
             fm.isDeferredFont(fontFile) == true) {
             physFont = fm.initialiseDeferredFont(fcInfo.firstFont.fontFile);
-            /* use findFont2D to get the right font from TTC's */
+            /* use findFont2D to get the right font from TTCs and variable fonts */
             if (physFont != null) {
-                if (isTTC) {
+                if (isTTC || isMultiFaceFont(physFont)) {
                     Font2D f2d = fm.findFont2D(fcInfo.firstFont.familyName,
                                                fcInfo.style,
                                                FontManager.NO_FALLBACK);
                     if (f2d instanceof PhysicalFont) { /* paranoia */
                         return (PhysicalFont)f2d;
                     } else {
-                        return null;
+                        return isTTC ? null : physFont;
                     }
                 } else {
                     return physFont;
@@ -322,6 +326,14 @@ public final class FontConfigManager {
             }
             physFont = fm.registerFontFile(fcInfo.firstFont.fontFile, null,
                                       fontFormat, true, fontRank);
+            if (physFont != null && (isTTC || isMultiFaceFont(physFont))) {
+                Font2D f2d = fm.findFont2D(fcInfo.firstFont.familyName,
+                                           fcInfo.style,
+                                           FontManager.NO_FALLBACK);
+                if (f2d instanceof PhysicalFont) {
+                    return (PhysicalFont)f2d;
+                }
+            }
         }
         return physFont;
     }

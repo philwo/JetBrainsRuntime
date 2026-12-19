@@ -360,12 +360,13 @@ extern "C" {
 /*
  * Class:     sun_font_SunLayoutEngine
  * Method:    createFace
- * Signature: (Lsun/font/Font2D;JJ)J
+ * Signature: (Lsun/font/Font2D;JI)J
  */
 JNIEXPORT jlong JNICALL Java_sun_font_SunLayoutEngine_createFace(JNIEnv *env,
                          jclass cls,
                          jobject font2D,
-                         jlong platformFontPtr) {
+                         jlong platformFontPtr,
+                         jint faceIndex) {
     Font2DPtr *fi = (Font2DPtr*)malloc(sizeof(Font2DPtr));
     if (!fi) {
         return 0;
@@ -380,6 +381,9 @@ JNIEXPORT jlong JNICALL Java_sun_font_SunLayoutEngine_createFace(JNIEnv *env,
     }
     hb_face_t *face = hb_face_create_for_tables(reference_table, fi,
                                                 cleanupFontInfo);
+    if (face != NULL && faceIndex != 0) {
+        hb_face_set_index(face, (unsigned int)faceIndex);
+    }
     return ptr_to_jlong(face);
 }
 

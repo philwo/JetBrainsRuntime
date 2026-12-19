@@ -216,7 +216,8 @@ public final class SunLayoutEngine implements LayoutEngine, LayoutEngineFactory 
               int slot, int slotShift);
 
     private static native long createFace(Font2D font,
-                                          long platformNativeFontPtr);
+                                          long platformNativeFontPtr,
+                                          int faceIndex);
 
     private static native void disposeFace(long facePtr);
 
@@ -230,8 +231,10 @@ public final class SunLayoutEngine implements LayoutEngine, LayoutEngineFactory 
 
         private synchronized long getNativePtr() {
             if (facePtr == null) {
+                int faceIndex = (font instanceof TrueTypeFont ttf) ? ttf.getFaceIndex() : 0;
                 facePtr = createFace(font,
-                        font.getPlatformNativeFontPtr());
+                        font.getPlatformNativeFontPtr(),
+                        faceIndex);
                 if (facePtr != 0) {
                     Disposer.addObjectRecord(font, this);
                 }

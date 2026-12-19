@@ -175,7 +175,7 @@ public class HBShaper {
         malloc_handle = tmp1;
 
         FunctionDescriptor createFaceDescriptor =
-            FunctionDescriptor.of(ADDRESS, ADDRESS);
+            FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT);
         MemorySegment create_face_symbol = SYM_LOOKUP.findOrThrow("HBCreateFace");
         @SuppressWarnings("restricted")
         MethodHandle tmp2 = LINKER.downcallHandle(create_face_symbol, createFaceDescriptor);
@@ -581,7 +581,8 @@ public class HBShaper {
                 if (get_table_data_fn == null) {
                     return;
                 }
-                face = (MemorySegment)create_face_handle.invokeExact(get_table_data_fn);
+                int faceIndex = (font2D instanceof TrueTypeFont ttf) ? ttf.getFaceIndex() : 0;
+                face = (MemorySegment)create_face_handle.invokeExact(get_table_data_fn, faceIndex);
             } catch (Throwable t) {
             }
         }

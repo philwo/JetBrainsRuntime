@@ -302,7 +302,8 @@ public class FileFontStrike extends PhysicalStrike {
             useNatives = !forceFreeTypeRendering && (rotation == 0 || rotation > 0 && useNativesForRotatedText) &&
                     pts >= 3.0 && pts <= 100.0 && (getImageWithAdvance || desc.fmHint == INTVAL_FRACTIONALMETRICS_ON) &&
                     !((TrueTypeFont)fileFont).useEmbeddedBitmapsForSize(intPtSize) &&
-                    !((TrueTypeFont)fileFont).hasCOLRTable();
+                    !((TrueTypeFont)fileFont).hasCOLRTable() &&
+                    !((TrueTypeFont)fileFont).isVariationInstance();
         }
         if (FontUtilities.isLogging() && FontUtilities.isWindows) {
             FontUtilities.logInfo("Strike for " + fileFont + " at size = " + intPtSize +
